@@ -242,7 +242,7 @@ The lifecycle of a ticket, as the plugin's `/kanban:work` skill drives it — ea
    since git will not check out a branch that is live in a worktree. `--merge` still exists for taking the merge in one motion (it
    targets the main branch and refuses if the checkout sits elsewhere).
 
-   The honest cost: worktrees now live for the whole review period rather than seconds, under `/tmp/claude-kanban` by default. That is
+   The honest cost: worktrees now live for the whole review period rather than seconds, under `.kanban/worktrees` by default. That is
    the point of the change rather than a regression, and landing, discard and the review verdicts all retire them.
 
 **Subtasks stay in their parent's worktree — and v2 splits the notion in two.** A **companion** subtask (extra work done *now*, as part
@@ -286,7 +286,7 @@ ticket branches cannot conflict with each other — or with you — over the boa
 
 ### Where worktrees live
 
-`<root>/<repo-name>-<hash>/<ticket-id>`, where the root defaults to `/tmp/claude-kanban` and the short hash of the main checkout's path
+`<root>/<repo-name>-<hash>/<ticket-id>`, where the root defaults to `.kanban/worktrees` and the short hash of the main checkout's path
 keeps two repos both named `api` apart. Override the root with `--dir`, `KANBAN_WORKTREE_DIR`, or a `worktree_root` entry in
 `.kanban/config.json` — flag beats env beats config.
 
@@ -588,6 +588,8 @@ The implementation checklist, kept as the record of scope.
   they are nested options on `TicketPatch` and get a `present_or_null` deserializer on the wire. Two things are deliberately
   out of reach: `status`, so Claude still cannot promote its own work to ready, and `draft` tickets, refused outright — the
   browser and the ops layer both allow that edit, but the MCP face keeps the standing "never touch draft tickets" rule
+- [x] `kanban_update_epic` — edit an existing epic's title, body, colour and `auto_merge`, with the same omit-to-leave-alone
+  patch shape and the same two exclusions as `kanban_update_ticket`: no `status`, and draft epics refused
 - [x] `kanban_note` — append to a ticket's progress log
 - [x] `kanban_bind_external` — record (or clear) a ticket's binding to an external work item; used by `/kanban:delegate`
 - [x] `kanban_refine` — flesh out a `stub` ticket or epic into a detailed spec, splitting into subtasks or sub-epics when it's too big;

@@ -5,7 +5,69 @@ All notable changes to this project are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.14.1] - 2026-12-17
+
+### Fixed
+
+- **Antigravity sessions served the wrong board.** `agy` starts plugin MCP servers in the plugin's own directory, so the
+  server anchored on the plugin checkout and served its `.kanban/` (a stale copy, for a local-path install) in every
+  project. Without `--store`/`KANBAN_STORE`, `claude-kanban mcp` now takes the project from the client's MCP roots, else
+  from its working directory unless that lies inside `PLUGIN_ROOT`/`CLAUDE_PLUGIN_ROOT`, else from the launching
+  process's working directory; failing all three, board tools return an error instead of a board from the plugin
+  directory. The startup log line names the store and its source (`flag`, `roots`, `cwd`, `parent-cwd`).
+
+## [3.14.0] - 2026-12-16
+
+### Added
+
+- **Ticket IDs and workflow icons in epic lists.** Epic checklist rows on both the board card and the epic detail pane
+  now show the ticket ID in monospace before the title and display workflow icons (`🔨` being worked on, `👀` in review)
+  with hover tooltips ahead of `todo` spec-status icons, omitting the icon once a ticket is done. `ChecklistItem` in
+  `board_view` also exposes the derived `column` field.
+
+### Changed
+
+- **Default worktree root moved to `.kanban/worktrees`.** Ticket worktrees now default to `.kanban/worktrees` instead of
+  `/tmp/claude-kanban` unless overridden via `--dir`, `KANBAN_WORKTREE_DIR`, or `worktree_root` in `.kanban/config.json`.
+
+### Fixed
+
+- **MCP `server/discover` initialization for Antigravity.** Upgraded `rmcp` to `3.15.0` and updated
+  `ServerHandler::get_info` to return `ServerConfig` so MCP `2026-07-28` `server/discover` probes succeed without
+  closing stdio.
+- **`/kanban-open` wait loop and duplicate board servers.** Fixed backgrounded `log=$(mktemp)` assignments in the
+  Antigravity and OpenCode open commands (with `/dev/null` stdin, early-exit checks, and temp log cleanup), and checked
+  for an existing live server before binding the default port so a running ephemeral-port server is reused.
+
+## [3.13.0] - 2026-12-16
+
+### Added
+
+- **Native Google Antigravity (`agy`) plugin support.** The repository now ships `.antigravity-plugin/plugin.json`,
+  `mcp_config.json` (launching `bin/kanban-mcp mcp --agent agy`), `model_decision`-scoped workflow rules in
+  `rules/kanban.md`, a dedicated `agents/kanban-worker.md` subagent (with `mainAgent: false` across internal
+  subagents), all eight slash commands as skills under `agy/skills/` (`/kanban-init`, `/kanban-open`, `/kanban-work`,
+  `/kanban-review`, `/kanban-delegate`, `/kanban-ticket`, `/kanban-epic`, `/kanban-archive`), and an installation and
+  usage guide in `docs/antigravity.md` (embedded in the in-app docs viewer).
+- **Launcher support for read-only plugin roots.** `bin/kanban-mcp` and `bin/kanban-mcp.ps1` now honor `PLUGIN_ROOT`,
+  fall back to `.antigravity-plugin/plugin.json` and root `plugin.json` for version detection, and stage the binary in
+  `PLUGIN_DATA` or the user cache when the plugin root is read-only.
+
+## [3.12.1] - 2026-11-24
+
+### Fixed
+
+- **Idle waits in `/kanban:work` and `/kanban:review`.** Loops no longer run a foreground `sleep`, which the harness
+  blocks. A new **Waiting** section has them arm a background until-loop that ends when `board.json` or `config.json`
+  changes or the wait runs out, then Yield. A board edit now wakes an idle loop early, and a loop at capacity Yields
+  until a subagent finishes instead of re-polling.
+
+## [3.12.0] - 2026-11-24
+
+### Added
+
+- **`kanban_update_epic`.** MCP can now edit an existing epic's title, body, colour and `auto_merge`. Omitted fields are
+  left alone; `status` is not editable, and draft epics are refused, as with `kanban_update_ticket`.
 
 ## [3.11.0] - 2026-11-18
 

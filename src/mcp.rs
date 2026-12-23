@@ -10,23 +10,33 @@
 //!
 //! stdout belongs to the protocol; logs go to stderr (see `cli::init_tracing`).
 
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
 use rmcp::{
-    ErrorData, ServerHandler, ServiceExt,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo},
-    schemars, tool, tool_handler, tool_router,
+    model::{CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult, ServerCapabilities, ServerConfig},
+    schemars,
+    service::{NotificationContext, Peer, RequestContext},
+    tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::Deserialize;
+use tokio::sync::watch;
 
 use crate::{
     config::Config,
-    ops::{self, Applied, NewEpicSpec, NewTicketSpec, Op, OpError, RefineTarget, TicketPatch, VerdictReview},
+    ops::{self, Applied, EpicPatch, NewEpicSpec, NewTicketSpec, Op, OpError, RefineTarget, TicketPatch, VerdictReview},
     store::{
         Store, derive,
         derive::BoardView,
         model::{Board, Column, ColumnId, Effort, EpicId, ReviewKind, Side, Status, TicketId, Verdict},
     },
+    workspace::{self, Source},
 };
 
 /// The workflow contract, shipped to the client as server instructions. Public because opencode never surfaces MCP
@@ -68,6 +78,7 @@ the user with kanban_block_landing, after git rebase --abort.\n\n\
 kanban_create_ticket and kanban_create_epic default to status=review so the user vets them. kanban_update_ticket edits \
 an existing ticket's fields, including depends_on — so a dependency discovered mid-flight is added, dropped or rewired \
 instead of living only in a note; it replaces the whole list, so read the ticket first and send the set you want. \
+kanban_update_epic does the same for an epic's title, body and colour. \
 `auto_merge` makes `/kanban:work` rebase and land the branch into main at review without a user seeing the merge — \
 never set it on tickets you create unless the user explicitly asked.\n\n\
 kanban_claim and kanban_start_landing stamp the card's owner, and kanban_note its author, with your own agent name by \
@@ -77,14 +88,95 @@ names the external worker it hands a ticket to.";
 /// The MCP server: a thin adapter from tools onto the shared ops layer and read model.
 #[derive(Debug, Clone)]
 pub struct KanbanServer {
-    store: Store,
+    store: StoreSlot,
     /// The name stamped as owner/author when a tool leaves `agent` unset — this harness's identity, set at launch.
     agent: String,
 }
 
-/// Run the stdio MCP server until the client disconnects. `agent` is the name stamped when a tool omits its own.
-pub fn run(store: Store, agent: String) -> anyhow::Result<()> {
-    tracing::info!(store = %store.dir().display(), agent = %agent, "MCP server on stdio");
+/// How long a tool call waits for the client's roots before using the store resolved without them.
+const ROOTS_WAIT: Duration = Duration::from_secs(2);
+
+/// The store this session serves, shared by every clone of the handler. It starts as whatever `workspace.rs` resolves
+/// without the client's help and is replaced once the client's MCP roots name a project — the only way an Antigravity
+/// session, started in the plugin directory, can learn its workspace through the protocol. An `Err` holds the reason no
+/// project could be found; every board tool reports it instead of touching a board.
+#[derive(Debug, Clone)]
+struct StoreSlot {
+    current: Arc<RwLock<Result<Store, String>>>,
+    /// `--store` / `KANBAN_STORE` was given: roots never override it.
+    explicit: bool,
+    /// `true` from an `initialize` that announced roots until they have been read, so an early tool call waits for them.
+    roots_pending: Arc<watch::Sender<bool>>,
+}
+
+impl StoreSlot {
+    fn new(initial: Result<Store, String>, explicit: bool) -> StoreSlot {
+        StoreSlot {
+            current: Arc::new(RwLock::new(initial)),
+            explicit,
+            roots_pending: Arc::new(watch::Sender::new(false)),
+        }
+    }
+
+    /// The store to act on, after giving announced-but-unread roots a moment to land.
+    async fn get(&self) -> Result<Store, String> {
+        let mut pending = self.roots_pending.subscribe();
+        if *pending.borrow() {
+            let _ = tokio::time::timeout(ROOTS_WAIT, pending.wait_for(|p| !p)).await;
+        }
+        self.current
+            .read()
+            .map_or_else(|_| Err("store slot poisoned".into()), |slot| slot.clone())
+    }
+
+    fn set(&self, value: Result<Store, String>) {
+        if let Ok(mut slot) = self.current.write() {
+            *slot = value;
+        }
+    }
+
+    /// Ask the client for its roots and, when one names a project, serve that project's board from now on.
+    ///
+    /// Roots are deprecated by SEP-2577, but they are still the one protocol channel that carries the client's workspace.
+    #[allow(deprecated)]
+    async fn refresh_from_roots(&self, peer: &Peer<RoleServer>) {
+        let uris: Vec<String> = match peer.list_roots().await {
+            Ok(listed) => listed.roots.into_iter().map(|root| root.uri).collect(),
+            Err(e) => return tracing::warn!("could not list the client's roots: {e}"),
+        };
+        tracing::info!(roots = ?uris, "client roots");
+        let plugin_root = workspace::plugin_root();
+        let Some(store) = workspace::store_from_roots(uris.iter().map(String::as_str), plugin_root.as_deref()) else {
+            return tracing::info!("no client root names a project — keeping the store resolved at startup");
+        };
+        let upgraded = tokio::task::spawn_blocking(move || store.upgrade().map(|_| store)).await;
+        match upgraded {
+            Ok(Ok(store)) => {
+                tracing::info!(store = %store.dir().display(), source = %Source::Roots, "store resolved");
+                self.set(Ok(store));
+            }
+            Ok(Err(e)) => self.set(Err(e.to_string())),
+            Err(e) => tracing::warn!("store upgrade task failed: {e}"),
+        }
+    }
+}
+
+/// Run the stdio MCP server until the client disconnects. `flag` is `--store` / `KANBAN_STORE`; without it the store is
+/// resolved as `workspace.rs` describes. `agent` is the name stamped when a tool omits its own.
+pub fn run(flag: Option<PathBuf>, agent: String) -> anyhow::Result<()> {
+    let explicit = flag.is_some();
+    let initial = match workspace::resolve_without_roots(flag) {
+        Ok(resolved) => {
+            resolved.store.upgrade()?;
+            tracing::info!(store = %resolved.store.dir().display(), source = %resolved.source, agent = %agent, "MCP server on stdio");
+            Ok(resolved.store)
+        }
+        Err(reason) => {
+            tracing::warn!(agent = %agent, "MCP server on stdio with no store until the client names a root: {reason}");
+            Err(reason)
+        }
+    };
+    let store = StoreSlot::new(initial, explicit);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
         let service = KanbanServer { store, agent }.serve(stdio()).await?;
@@ -285,6 +377,28 @@ pub struct CreateEpicParams {
     pub status: Option<String>,
     /// Let every ticket in this epic land in main unattended — one dial for the whole work stream. Defaults to false,
     /// and you never set it unless the user explicitly asked for it.
+    #[serde(default)]
+    pub auto_merge: Option<bool>,
+    /// The board version from your latest `kanban_board` read.
+    pub expected_version: u64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct UpdateEpicParams {
+    /// The epic id, e.g. "EP-2".
+    pub epic: String,
+    /// A new title. Omit to leave it alone.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// A new markdown body, replacing the epic's description wholesale. Omit to leave it alone.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// CSS hex colour for the epic's cards, e.g. "#7c9cf5". Omit to leave it alone.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Whether every ticket in this epic may land in main unattended. Omit to leave it alone. Only ever set it to true at
+    /// the user's explicit request.
     #[serde(default)]
     pub auto_merge: Option<bool>,
     /// The board version from your latest `kanban_board` read.
@@ -629,7 +743,7 @@ impl KanbanServer {
         // Claiming is the MCP door into `doing` (kanban_move passes no owner, so it can't enter) — with the minesweeper
         // toggle on, a ready claim is the delegation moment.
         self.apply_then(Some(p.expected_version), op, move |store| {
-            crate::minesweeper::delegate_entering_doing(store, &id)
+            crate::minesweeper::delegate_entering_doing(store, &id);
         })
         .await
     }
@@ -701,7 +815,10 @@ impl KanbanServer {
             branch: p.branch,
         };
         let (guard_id, expected_version) = (id.clone(), p.expected_version);
-        let store = self.store.clone();
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(unresolved) => return Ok(unresolved),
+        };
         let result = tokio::task::spawn_blocking(move || {
             // The close-out's dirty check used to belong to `kanban_worktree_finish`, which no longer runs here — the
             // worktree outlives review now. So the guarantee moves onto the move itself. Agents only: a user dragging
@@ -783,6 +900,28 @@ impl KanbanServer {
         self.apply(Some(p.expected_version), op).await
     }
 
+    /// Edit an existing epic's descriptive fields: title, body, colour and `auto_merge`. Every field is optional: omit one
+    /// and it is left untouched; `body` replaces the description wholesale. Draft epics are refused — they are the user's
+    /// to shape. `status` is deliberately absent: promoting an epic to ready stays the user's call, and refining a stub
+    /// epic is `kanban_refine`'s job.
+    #[tool]
+    async fn kanban_update_epic(&self, Parameters(p): Parameters<UpdateEpicParams>) -> Result<CallToolResult, ErrorData> {
+        let patch = EpicPatch {
+            title: p.title,
+            color: p.color,
+            body: p.body,
+            auto_merge: p.auto_merge,
+        };
+        let id = EpicId(p.epic);
+        let guard_id = id.clone();
+        self.apply_guarded(
+            p.expected_version,
+            move |board| refuse_draft_epic(board, &guard_id),
+            Op::UpdateEpic { id, patch },
+        )
+        .await
+    }
+
     /// Append a timestamped entry to a ticket's progress log. Note progress after each meaningful chunk of work.
     #[tool]
     async fn kanban_note(&self, Parameters(p): Parameters<NoteParams>) -> Result<CallToolResult, ErrorData> {
@@ -821,7 +960,10 @@ impl KanbanServer {
     /// the review, and is recorded on the review log with the verdict.
     #[tool]
     async fn kanban_review(&self, Parameters(p): Parameters<ReviewParams>) -> Result<CallToolResult, ErrorData> {
-        let store = self.store.clone();
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(unresolved) => return Ok(unresolved),
+        };
         let harness = self.agent.clone();
         let result = tokio::task::spawn_blocking(move || {
             let config = Config::load(store.dir())?;
@@ -870,7 +1012,10 @@ impl KanbanServer {
     /// stay in their parent's worktree (never create a worktree from inside a worktree). Commit after logical chunks.
     #[tool]
     async fn kanban_worktree_start(&self, Parameters(p): Parameters<WorktreeStartParams>) -> Result<CallToolResult, ErrorData> {
-        let store = self.store.clone();
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(unresolved) => return Ok(unresolved),
+        };
         let opts = crate::worktree::StartOpts {
             base: p.base,
             slug: p.slug,
@@ -895,7 +1040,10 @@ impl KanbanServer {
     /// user's call — never do it unasked.
     #[tool]
     async fn kanban_worktree_finish(&self, Parameters(p): Parameters<WorktreeFinishParams>) -> Result<CallToolResult, ErrorData> {
-        let store = self.store.clone();
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(unresolved) => return Ok(unresolved),
+        };
         let result = tokio::task::spawn_blocking(move || {
             crate::worktree::finish(
                 &store,
@@ -946,12 +1094,23 @@ impl KanbanServer {
 // ---- plumbing --------------------------------------------------------------------------------------------------------------
 
 impl KanbanServer {
+    /// The store this session acts on, or the tool error explaining why there is none.
+    async fn store(&self) -> Result<Store, CallToolResult> {
+        self.store
+            .get()
+            .await
+            .map_err(|reason| CallToolResult::error(vec![ContentBlock::text(reason)]))
+    }
+
     /// Read-only tools: run against the store off the async threads, answer with structured JSON.
     async fn read(
         &self,
         f: impl FnOnce(&Store) -> Result<serde_json::Value, OpError> + Send + 'static,
     ) -> Result<CallToolResult, ErrorData> {
-        let store = self.store.clone();
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(unresolved) => return Ok(unresolved),
+        };
         let result = tokio::task::spawn_blocking(move || f(&store))
             .await
             .map_err(|e| ErrorData::internal_error(format!("task failed: {e}"), None))?;
@@ -975,7 +1134,10 @@ impl KanbanServer {
         op: Op,
         after: impl FnOnce(&Store) + Send + 'static,
     ) -> Result<CallToolResult, ErrorData> {
-        let store = self.store.clone();
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(unresolved) => return Ok(unresolved),
+        };
         let result = tokio::task::spawn_blocking(move || {
             let applied = ops::apply(&store, expected_version, op);
             if applied.is_ok() {
@@ -992,9 +1154,21 @@ impl KanbanServer {
     /// lock separately, but `expected_version` closes the gap — anything landing in between bumps the board version, and
     /// the apply is then rejected as a conflict rather than acting on the status this read saw.
     async fn apply_unless_draft(&self, expected_version: u64, id: TicketId, op: Op) -> Result<CallToolResult, ErrorData> {
-        let store = self.store.clone();
+        self.apply_guarded(expected_version, move |board| refuse_draft(board, &id), op)
+            .await
+    }
+
+    /// Apply `op` only once `guard` has passed against the current board — the shared shape of the draft refusals.
+    async fn apply_guarded<G>(&self, expected_version: u64, guard: G, op: Op) -> Result<CallToolResult, ErrorData>
+    where
+        G: FnOnce(&Board) -> Result<(), OpError> + Send + 'static,
+    {
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(unresolved) => return Ok(unresolved),
+        };
         let result = tokio::task::spawn_blocking(move || {
-            refuse_draft(&store.read_board()?, &id)?;
+            guard(&store.read_board()?)?;
             ops::apply(&store, Some(expected_version), op)
         })
         .await
@@ -1169,6 +1343,17 @@ fn refuse_draft(board: &Board, id: &TicketId) -> Result<(), OpError> {
     }
 }
 
+/// [`refuse_draft`] for epics: a draft epic is the user's to shape, exactly as a draft ticket is.
+fn refuse_draft_epic(board: &Board, id: &EpicId) -> Result<(), OpError> {
+    match board.epic(id) {
+        None => Err(OpError::NotFound(id.to_string())),
+        Some(e) if e.status == Status::Draft => Err(OpError::Invalid(format!(
+            "{id} is a draft — drafts are the user's to shape, not yours to edit"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
 // ---- board shaping ---------------------------------------------------------------------------------------------------------
 
 /// What replaces the omitted done tickets, spelled out so a fresh session knows both ways back to the full text.
@@ -1300,12 +1485,38 @@ fn new_epic_spec(p: NewEpicParam) -> Result<NewEpicSpec, ErrorData> {
 #[tool_handler]
 #[allow(clippy::unused_async_trait_impl)] // the macro generates an async fn with no awaits; not ours to change
 impl ServerHandler for KanbanServer {
-    fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::default();
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.server_info = Implementation::from_build_env();
         info.instructions = Some(INSTRUCTIONS.into());
         info
+    }
+
+    /// Note whether the client will tell us its workspace roots, so tool calls racing the handshake wait for them.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        if !self.store.explicit && request.capabilities.roots.is_some() {
+            self.store.roots_pending.send_replace(true);
+        }
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if *self.store.roots_pending.borrow() {
+            self.store.refresh_from_roots(&context.peer).await;
+            self.store.roots_pending.send_replace(false);
+        }
+    }
+
+    async fn on_roots_list_changed(&self, context: NotificationContext<RoleServer>) {
+        if !self.store.explicit {
+            self.store.refresh_from_roots(&context.peer).await;
+        }
     }
 }
 

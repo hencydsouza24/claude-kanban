@@ -545,22 +545,119 @@ fn seed_epic(store: &Store, title: &str, titles: &[&str]) -> EpicId {
     epic
 }
 
-/// Each ticket line in an epic carries its status icon before the title, on both the board card and the detail pane.
+/// Extract the single epic checklist `<li>...</li>` for `ticket_id` so assertions target the checklist row rather than
+/// unrelated ticket cards elsewhere on `/ui/board`.
+fn epic_list_item<'a>(html: &'a str, ticket_id: &str) -> &'a str {
+    let needle = format!("hx-get=\"/ui/ticket/{ticket_id}\"");
+    html.split("<li ")
+        .skip(1)
+        .filter_map(|chunk| chunk.split_once("</li>").map(|(li, _)| li))
+        .find(|li| li.contains(&needle))
+        .unwrap_or_else(|| panic!("no epic checklist <li> for {ticket_id} in:\n{html}"))
+}
+
+/// Each ticket line in an epic carries its workflow or spec-status icon, ticket ID, and title (in that order) on both
+/// the board card and the epic detail pane; `done` rows omit the icon since the checked checkbox already shows completion.
 #[tokio::test]
 async fn epic_ticket_lines_show_a_status_icon() {
     let (_dir, router, store) = test_app();
-    seed_epic(&store, "Auth", &["Ready one", "Stubby"]);
-    let stub = Op::SetTicketStatus {
-        id: TicketId("K-2".into()),
-        status: Status::Stub,
+    seed_epic(
+        &store,
+        "Auth",
+        &[
+            "Draft one",
+            "Stub one",
+            "Spec review one",
+            "Ready one",
+            "Active stub",
+            "In code review",
+            "Finished one",
+        ],
+    );
+
+    let set_status = |id: &str, status: Status| {
+        ops::apply(
+            &store,
+            None,
+            Op::SetTicketStatus {
+                id: TicketId(id.into()),
+                status,
+            },
+        )
+        .unwrap();
     };
-    ops::apply(&store, None, stub).unwrap();
+    let move_to = |id: &str, to: ColumnId| {
+        ops::apply(
+            &store,
+            None,
+            Op::MoveTicket {
+                id: TicketId(id.into()),
+                to,
+                position: None,
+                owner: (to == ColumnId::Doing).then(|| "worker".into()),
+                branch: (to == ColumnId::Review).then(|| "k-6/review".into()),
+            },
+        )
+        .unwrap();
+    };
+
+    set_status("K-1", Status::Draft);
+    set_status("K-2", Status::Stub);
+    set_status("K-3", Status::Review);
+    // K-4 stays Todo + Ready.
+    // K-5 is a stub moved to Doing: workflow column takes precedence over spec status.
+    set_status("K-5", Status::Stub);
+    move_to("K-5", ColumnId::Doing);
+    move_to("K-6", ColumnId::Review);
+    move_to("K-7", ColumnId::Done);
 
     let board = body_text(router.clone().oneshot(get("/ui/board")).await.unwrap()).await;
     let detail = body_text(router.oneshot(get("/ui/epic/EP-1")).await.unwrap()).await;
-    let has_icons = |html: &String| html.contains("👍</span>") && html.contains("🪵</span>");
-    assert!(has_icons(&board), "board card: {board}");
-    assert!(has_icons(&detail), "detail pane: {detail}");
+
+    let active_cases = [
+        ("K-1", "📝", "draft", "Draft one"),
+        ("K-2", "🪵", "stub", "Stub one"),
+        ("K-3", "📋", "spec review", "Spec review one"),
+        ("K-4", "👍", "ready", "Ready one"),
+        ("K-5", "🔨", "being worked on", "Active stub"),
+        ("K-6", "👀", "in review", "In code review"),
+    ];
+
+    let assert_view = |label: &str, html: &str| {
+        let assert_active = |&(id, glyph, tooltip, title): &(&str, &str, &str, &str)| {
+            let li = epic_list_item(html, id);
+            let icon_tag = format!("<span aria-hidden=\"true\" title=\"{tooltip}\">{glyph}</span>");
+            let id_tag = format!(">{id}</span>");
+            let title_tag = format!(">{title}</span>");
+            let icon_pos = li
+                .find(&icon_tag)
+                .unwrap_or_else(|| panic!("{label} {id} missing icon {icon_tag}: {li}"));
+            let id_pos = li
+                .find(&id_tag)
+                .unwrap_or_else(|| panic!("{label} {id} missing ticket id {id_tag}: {li}"));
+            let title_pos = li
+                .find(&title_tag)
+                .unwrap_or_else(|| panic!("{label} {id} missing title {title_tag}: {li}"));
+            assert!(
+                icon_pos < id_pos && id_pos < title_pos,
+                "{label} {id} expected icon < id < title: {li}"
+            );
+            assert!(li.contains("white-space: nowrap"), "{label} {id} missing nowrap on id: {li}");
+        };
+        active_cases.iter().for_each(assert_active);
+
+        let done_li = epic_list_item(html, "K-7");
+        assert!(done_li.contains("checked"), "{label} K-7 should be checked: {done_li}");
+        assert!(done_li.contains(">K-7</span>"), "{label} K-7 missing ticket id: {done_li}");
+        assert!(done_li.contains("line-through"), "{label} K-7 should be struck through: {done_li}");
+        assert!(
+            !done_li.contains("aria-hidden=\"true\""),
+            "{label} K-7 done row must omit status/workflow icon: {done_li}"
+        );
+    };
+
+    assert_view("board card", &board);
+    assert_view("detail pane", &detail);
 }
 
 #[tokio::test]
@@ -1541,6 +1638,12 @@ async fn the_default_port_hunts_but_an_explicit_port_fails_loudly() {
     };
     assert_eq!((pid, reported), (std::process::id(), port));
 
+    // Even when the default port is free (port 0 always binds), a live serve.pid still prevents a duplicate server.
+    let Bound::AlreadyServed { pid, port: reported } = bind_listener(&store, None, 0).await.unwrap() else {
+        panic!("a live serve.pid must be reported even when the default port is free");
+    };
+    assert_eq!((pid, reported), (std::process::id(), port));
+
     // A dead pid is a stale file: hunt again instead of refusing to serve.
     std::fs::write(store.dir().join("serve.pid"), r#"{"pid": 4009999999, "port": 4747}"#).unwrap();
     assert!(matches!(bind_listener(&store, None, taken).await.unwrap(), Bound::Listener(_)));
@@ -1836,9 +1939,13 @@ mod docs_ui {
         for title in SEED_TITLES {
             assert!(html.contains(title), "the TOC must list {title}: {html}");
         }
-        // Alphabetically first is automation.md — its article is primed for glue.js to render.
+        // Alphabetically first is antigravity.md — its article is primed for glue.js to render.
         assert!(
-            html.contains(r#"data-md-src="/raw/docs/automation.md""#),
+            html.contains("Using the board with Antigravity (agy)"),
+            "the TOC must list the Antigravity guide: {html}"
+        );
+        assert!(
+            html.contains(r#"data-md-src="/raw/docs/antigravity.md""#),
             "the leading entry's article must be primed: {html}"
         );
         // The dialog closes via a form method="dialog" button, the same shape the diff modal uses.
